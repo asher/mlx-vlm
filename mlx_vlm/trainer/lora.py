@@ -21,7 +21,13 @@ class LoRaLayer(nn.Module):
 
         output_dims, input_dims = linear.weight.shape
         if isinstance(linear, nn.QuantizedLinear):
-            input_dims *= 32 // linear.bits
+            if getattr(linear, "kquant_type", ""):
+                from mlx_lm.kquant_layers import CODEC_GEOMETRY
+
+                _, _, bpb, wpb = CODEC_GEOMETRY[linear.kquant_type]
+                input_dims = input_dims * wpb // bpb
+            else:
+                input_dims *= 32 // linear.bits
 
         std_dev = 1 / math.sqrt(rank)
 
@@ -42,29 +48,39 @@ class LoRaLayer(nn.Module):
 def replace_lora_with_linear(model):
     for i, layer in enumerate(model.layers):
         if isinstance(layer, LoRaLayer):
-            # Compute the final merged weight
+            orig = layer.original_layer
+
+            if isinstance(orig, nn.QuantizedLinear):
+                weight = mx.dequantize(
+                    orig.weight,
+                    orig.scales,
+                    getattr(orig, "biases", None),
+                    group_size=orig.group_size,
+                    bits=orig.bits,
+                    mode=getattr(orig, "mode", "affine"),
+                    kquant_type=getattr(orig, "kquant_type", ""),
+                )
+            else:
+                weight = orig.weight
+
             lora_update = layer.scale * (layer.A @ layer.B)
-            updated_weight = layer.original_layer.weight + lora_update
-            use_bias = layer.original_layer.bias is not None
+            updated_weight = weight + lora_update
 
-            updated_bias = layer.original_layer.bias
-
-            # Create a new Linear layer with the updated parameters
+            use_bias = orig.bias is not None
             new_linear_layer = nn.Linear(
-                updated_weight.size(1), updated_weight.size(0), bias=use_bias
+                updated_weight.shape[1], updated_weight.shape[0], bias=use_bias
             )
-
             new_linear_layer.weight = updated_weight
-
             if use_bias:
-                new_linear_layer.bias = updated_bias
+                new_linear_layer.bias = orig.bias
 
-            if isinstance(layer.original_layer, nn.QuantizedLinear):
+            if isinstance(orig, nn.QuantizedLinear):
                 new_linear_layer = nn.QuantizedLinear.from_linear(
                     new_linear_layer,
-                    new_linear_layer.group_size,
-                    new_linear_layer.bits,
+                    orig.group_size,
+                    orig.bits,
+                    mode=getattr(orig, "mode", "affine"),
+                    kquant_type=getattr(orig, "kquant_type", ""),
                 )
 
-            # Replace the LoRaLayer with the new Linear layer in the model
             model.layers[i] = new_linear_layer

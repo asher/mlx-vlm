@@ -29,6 +29,10 @@ QUANT_RECIPES = [
     "mixed_4_8",
 ]
 
+from mlx_lm.kquant_layers import KQUANT_PRESETS
+
+ALL_RECIPES = QUANT_RECIPES + sorted(KQUANT_PRESETS.keys())
+
 
 def mixed_quant_predicate_builder(
     recipe: str, model: nn.Module
@@ -105,9 +109,11 @@ def convert(
     hf_path: str,
     mlx_path: str = "mlx_model",
     quantize: bool = False,
-    q_group_size: int = 64,
-    q_bits: int = 4,
+    q_group_size: Optional[int] = None,
+    q_bits: Optional[int] = None,
     q_mode: str = "affine",
+    kquant_type: str = "",
+    imatrix: Optional[str] = None,
     dtype: Optional[str] = None,
     upload_repo: str = None,
     revision: Optional[str] = None,
@@ -131,7 +137,13 @@ def convert(
         return True
 
     if isinstance(quant_predicate, str):
-        quant_predicate = mixed_quant_predicate_builder(quant_predicate, model)
+        if quant_predicate in KQUANT_PRESETS:
+            from mlx_lm.kquant_layers import kquant_predicate_builder
+
+            quant_predicate = kquant_predicate_builder(quant_predicate, model)
+            q_mode = "kquant"
+        else:
+            quant_predicate = mixed_quant_predicate_builder(quant_predicate, model)
 
     quant_predicate = quant_predicate or base_quant_predicate
 
@@ -166,7 +178,9 @@ def convert(
             q_group_size,
             q_bits,
             mode=q_mode,
+            kquant_type=kquant_type,
             quant_predicate=quant_predicate,
+            imatrix_path=imatrix,
         )
 
     if dequantize:
@@ -252,8 +266,20 @@ def configure_parser() -> argparse.ArgumentParser:
         "--q-mode",
         help="The quantization mode.",
         type=str,
-        choices=["affine", "mxfp4", "nvfp4", "mxfp8"],
+        choices=["affine", "mxfp4", "nvfp4", "mxfp8", "kquant"],
         default="affine",
+    )
+    parser.add_argument(
+        "--kquant-type",
+        help="Codec for uniform kquant quantization (e.g., q4_k, q5_k). Used with --q-mode kquant.",
+        type=str,
+        default="",
+    )
+    parser.add_argument(
+        "--imatrix",
+        help="Path to imatrix file (.dat or .gguf) for importance-weighted kquant.",
+        type=str,
+        default=None,
     )
     parser.add_argument(
         "--dtype",
@@ -265,7 +291,7 @@ def configure_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quant-predicate",
         help=f"Mixed-bit quantization recipe.",
-        choices=QUANT_RECIPES,
+        choices=ALL_RECIPES,
         type=str,
         required=False,
     )

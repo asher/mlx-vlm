@@ -4,6 +4,7 @@ import inspect
 import json
 import logging
 import math
+import re
 from io import BytesIO
 from pathlib import Path
 from textwrap import dedent
@@ -79,6 +80,17 @@ def quantize_activations(model: nn.Module) -> nn.Module:
     return model
 
 
+_MULTIMODAL_MODULE_PATTERN = re.compile(
+    r"(^|\.)("
+    r"vision_tower|vision_model|visual"
+    r"|audio_tower|audio_model"
+    r"|multi_modal_projector|vl_connector|connector|merger"
+    r"|embed_vision|embed_audio"
+    r"|sam_model|code_predictor|img_projector"
+    r")(\.|$)"
+)
+
+
 def skip_multimodal_module(path: str) -> bool:
     """
     Check if a multimodal module (vision/audio) should skip quantization.
@@ -89,18 +101,7 @@ def skip_multimodal_module(path: str) -> bool:
     Returns:
         bool: True if the module is multimodal and should skip quantization, False otherwise
     """
-    multimodal_modules = (
-        "vision_model",
-        "vision_tower",
-        "vl_connector",
-        "sam_model",
-        "audio_model",
-        "audio_tower",
-        "code_predictor",
-        "img_projector",
-        "multi_modal_projector",
-    )
-    return any(module in path for module in multimodal_modules)
+    return bool(_MULTIMODAL_MODULE_PATTERN.search(path))
 
 
 def get_model_and_args(config: dict):
@@ -191,7 +192,9 @@ def get_model_path(
     return model_path
 
 
-def load_model(model_path: Path, lazy: bool = False, **kwargs) -> nn.Module:
+def load_model(
+    model_path: Path, lazy: bool = False, strict: bool = True, **kwargs
+) -> nn.Module:
     """
     Load and initialize the model from a given path.
 
@@ -200,6 +203,10 @@ def load_model(model_path: Path, lazy: bool = False, **kwargs) -> nn.Module:
         lazy (bool): If False eval the model parameters to make sure they are
             loaded in memory before returning, otherwise they will be loaded
             when needed. Default: ``False``
+        strict (bool): If True, raise an error when the checkpoint is missing
+            weights or contains unexpected ones. Set False to load text-only
+            extracts of VLM checkpoints (missing vision_tower weights).
+            Default: ``True``.
         revision (str, optional): A revision id which can be a branch name,
             a tag, or a commit hash. Default: ``None``.
         quantize_activations (bool, optional): If True, convert QuantizedLinear layers
@@ -301,21 +308,24 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
                 config["quantization_config"] = quantization_config
 
         if quantization_config is not None:
-            quant_method = quantization_config.get("quant_method")
-            quantization = None
-            if quant_method == "compressed-tensors":
-                quantization = {"group_size": 32, "bits": 4, "mode": "affine"}
-            elif quant_method == "mxfp4":
-                quantization = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
-            elif quant_method in ("awq", "gptq", "bitnet"):
-                logging.warning(
-                    "Quantization method %s is not supported in mlx_vlm.load_model()",
-                    quant_method,
-                )
+            if quantization_config.get("mode") == "kquant":
+                config["quantization"] = quantization_config
+            else:
+                quant_method = quantization_config.get("quant_method")
+                quantization = None
+                if quant_method == "compressed-tensors":
+                    quantization = {"group_size": 32, "bits": 4, "mode": "affine"}
+                elif quant_method == "mxfp4":
+                    quantization = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+                elif quant_method in ("awq", "gptq", "bitnet"):
+                    logging.warning(
+                        "Quantization method %s is not supported in mlx_vlm.load_model()",
+                        quant_method,
+                    )
 
-            if quantization is not None:
-                config["quantization"] = quantization
-                config["quantization_config"] = quantization
+                if quantization is not None:
+                    config["quantization"] = quantization
+                    config["quantization_config"] = quantization
 
     if has_quantization:
         for quantization_key in ("quantization", "quantization_config"):
@@ -324,37 +334,43 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
                 config[quantization_key] = quantization_value
 
     if (quantization := config.get("quantization", None)) is not None:
-        # Handle legacy models which may or may not have vision quantized
-        # TODO: Re-upload the models with the new quantization config and remove this
-        skip_vision = config.get("vision_config", {}).get("skip_vision", False)
         quantized_model = (
             model.language_model._model
             if getattr(model, "_is_text_model", False)
             else model
         )
 
-        def get_class_predicate(p, m):
-            # Always skip vision and audio models
-            if skip_multimodal_module(p) and skip_vision:
-                return False
-            # Handle custom per layer quantizations
-            if p in config["quantization"]:
-                return config["quantization"][p]
-            if not hasattr(m, "to_quantized"):
-                return False
-            # Skip layers not divisible by 64
-            if hasattr(m, "weight") and m.weight.size % 64 != 0:
-                return False
-            # Handle legacy models which may not have everything quantized
-            return f"{p}.scales" in weights
+        if quantization.get("mode") == "kquant":
+            from mlx_lm.kquant_layers import install_kquant_modules
 
-        nn.quantize(
-            quantized_model,
-            group_size=quantization["group_size"],
-            bits=quantization["bits"],
-            mode=quantization.get("mode", "affine"),
-            class_predicate=get_class_predicate,
-        )
+            install_kquant_modules(quantized_model, quantization.get("per_tensor", {}))
+        else:
+            # Handle legacy models which may or may not have vision quantized
+            # TODO: Re-upload the models with the new quantization config and remove this
+            skip_vision = config.get("vision_config", {}).get("skip_vision", False)
+
+            def get_class_predicate(p, m):
+                # Always skip vision and audio models
+                if skip_multimodal_module(p) and skip_vision:
+                    return False
+                # Handle custom per layer quantizations
+                if p in config["quantization"]:
+                    return config["quantization"][p]
+                if not hasattr(m, "to_quantized"):
+                    return False
+                # Skip layers not divisible by 64
+                if hasattr(m, "weight") and m.weight.size % 64 != 0:
+                    return False
+                # Handle legacy models which may not have everything quantized
+                return f"{p}.scales" in weights
+
+            nn.quantize(
+                quantized_model,
+                group_size=quantization["group_size"],
+                bits=quantization["bits"],
+                mode=quantization.get("mode", "affine"),
+                class_predicate=get_class_predicate,
+            )
 
     if kwargs.get("quantize_activations", False):
         if quantization is None:
@@ -364,7 +380,7 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
             )
         model = quantize_activations(model)
 
-    model.load_weights(list(weights.items()))
+    model.load_weights(list(weights.items()), strict=strict)
 
     if not lazy:
         mx.eval(model.parameters())

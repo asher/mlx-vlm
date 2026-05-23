@@ -20,6 +20,7 @@ from mlx_vlm.utils import (
     prepare_inputs,
     process_inputs_with_fallback,
     sanitize_weights,
+    skip_multimodal_module,
     update_module_configs,
 )
 
@@ -242,6 +243,112 @@ def test_quantize_module():
         "bits": 4,
         "mode": "affine",
     }
+
+
+def test_quantize_module_kquant():
+    class DummyModule(nn.Module):
+        def __init__(self, shape):
+            super().__init__()
+            self.language_model = nn.Linear(shape[1], shape[1])
+            self.vision_model = nn.Linear(shape[1], shape[1])
+
+    module = DummyModule((256, 256))
+    config = {}
+    _, updated_config = quantize_model(
+        module,
+        config,
+        group_size=None,
+        bits=None,
+        mode="kquant",
+        kquant_type="q4_k",
+    )
+
+    qc = updated_config["quantization"]
+    assert qc["mode"] == "kquant"
+    assert isinstance(qc["per_tensor"], dict)
+    assert hasattr(module.language_model, "kquant_type")
+    assert module.language_model.kquant_type == "q4_k"
+
+
+def test_skip_multimodal_module_matches_known_vlm_towers():
+    # Standard towers
+    assert skip_multimodal_module("vision_tower.blocks.0.attn.qkv.weight")
+    assert skip_multimodal_module("audio_tower.encoder.layers.3.weight")
+    assert skip_multimodal_module("model.vision_model.embeddings.weight")
+    assert skip_multimodal_module("multi_modal_projector.linear.weight")
+
+    # Gemma-4 multimodal embedders (previously missed)
+    assert skip_multimodal_module("embed_vision.embedding_projection")
+    assert skip_multimodal_module("embed_audio.embedding_projection")
+
+    # Qwen-VL style (previously missed)
+    assert skip_multimodal_module("visual.blocks.0.attn.qkv.weight")
+    assert skip_multimodal_module("visual.merger.linear_fc1.weight")
+
+    # mlx-vlm legacy names retained
+    assert skip_multimodal_module("sam_model.encoder.weight")
+    assert skip_multimodal_module("img_projector.linear.weight")
+
+    # Anchored: language paths must NOT match even when they contain substrings
+    assert not skip_multimodal_module("language_model.model.layers.0.self_attn.q_proj")
+    assert not skip_multimodal_module("language_model.lm_head.weight")
+    assert not skip_multimodal_module("model.embed_tokens.weight")
+
+
+def test_load_model_forwards_strict_to_load_weights():
+    safe_open = MagicMock()
+    safe_open.__enter__.return_value.metadata.return_value = {"format": "mlx"}
+
+    class FakeArgs:
+        @classmethod
+        def from_dict(cls, config):
+            return cls()
+
+    class FakeLM(nn.Module):
+        def __init__(self, args):
+            super().__init__()
+            self.model = nn.Linear(2, 2, bias=False)
+
+        def __call__(self, inputs, cache=None):
+            return self.model(inputs)
+
+    load_weights_calls = []
+
+    def fake_load_weights(self, items, *, strict=True):
+        load_weights_calls.append({"strict": strict, "n_items": len(items)})
+
+    with (
+        patch("mlx_vlm.utils.load_config", return_value={"model_type": "llama"}),
+        patch("mlx_vlm.utils.glob.glob", return_value=["/tmp/model/model.safetensors"]),
+        patch("mlx_vlm.utils.mx.load", return_value={"model.weight": mx.zeros((2, 2))}),
+        patch("mlx_vlm.utils.safetensors.safe_open", return_value=safe_open),
+        patch("mlx_lm.utils._get_classes", return_value=(FakeLM, FakeArgs)),
+        patch.object(nn.Module, "load_weights", fake_load_weights),
+    ):
+        load_model(Path("/tmp/model"), lazy=True, strict=False)
+
+    assert load_weights_calls, "load_weights was never called"
+    assert load_weights_calls[0]["strict"] is False
+
+
+def test_load_model_kquant_dispatch_installs_kquant_modules():
+    from mlx_lm.kquant_layers import install_kquant_modules
+
+    class Tiny(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(256, 256, bias=False)
+            self.down_proj = nn.Linear(256, 256, bias=False)
+
+    model = Tiny()
+    per_tensor = {"q_proj": "q4_k", "down_proj": "q5_k"}
+
+    install_kquant_modules(model, per_tensor)
+
+    assert isinstance(model.q_proj, nn.QuantizedLinear)
+    assert getattr(model.q_proj, "kquant_type", "") == "q4_k"
+    assert isinstance(model.down_proj, nn.QuantizedLinear)
+    assert getattr(model.down_proj, "kquant_type", "") == "q5_k"
 
 
 def test_prepare_inputs():
